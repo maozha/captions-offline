@@ -95,7 +95,7 @@ async function prepare(){
   const had = navigator.serviceWorker && navigator.serviceWorker.controller;
   if(had) navigator.serviceWorker.oncontrollerchange = () => { if(!started && $('#bar').hidden) location.reload() };   // a new version just arrived
   if(!('serviceWorker' in navigator) || !window.caches) return say('הדפדפן הזה לא מתאים. צריך לפתוח בכרום, בכתובת שמתחילה ב־https.');
-  try{ await navigator.serviceWorker.register('sw.js') }catch(e){ if(!navigator.serviceWorker.controller) return say('אין חיבור. בפעם הראשונה צריך אינטרנט.') }
+  try{ const r = await navigator.serviceWorker.register('sw.js', {updateViaCache:'none'}); r.update().catch(() => {}) }catch(e){ if(!navigator.serviceWorker.controller) return say('אין חיבור. בפעם הראשונה צריך אינטרנט.') }
   await navigator.serviceWorker.ready;
   if(!crossOriginIsolated && !sessionStorage.getItem('again')){ sessionStorage.setItem('again', 1); location.reload(); return }
   const list = await missing();
