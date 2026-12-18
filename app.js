@@ -20,7 +20,23 @@ const feed = $('#feed'), quad = $('#quad'), segs = new Map();
 /* ---------- the engine: worker.js, on this tablet ---------- */
 function send(m){ if(worker) worker.postMessage(m) }
 function say(t){ $('#goTx').textContent = t }
-function startWorker(){
+const cores = navigator.hardwareConcurrency || 4;
+async function tune(){                    // once: which split of processor cores is fastest on this tablet?
+  const saved = store.get('rc-cores', null);
+  if(saved && saved.v === 2 && saved.cores === cores) return saved;
+  const tries = !crossOriginIsolated ? [[1,1]] : cores >= 8 ? [[4,2],[6,2],[2,2],[3,1]] : cores >= 6 ? [[4,2],[3,1],[2,1]] : cores >= 4 ? [[3,1],[2,2],[2,1]] : [[2,1],[1,1]];
+  let best = {v:2, cores, threads:tries[0][0], beside:tries[0][1], ms:Infinity};
+  if(tries.length > 1) for(const [i, [threads, beside]] of tries.entries()){
+    say(`מתאים את עצמו לטאבלט… שלב ${i + 1} מתוך ${tries.length} (פעם אחת בלבד)`);
+    const w = new Worker('worker.js');
+    const ms = await new Promise(ok => { w.onmessage = e => ok(e.data.t === 'bench' ? e.data.ms : Infinity); w.onerror = () => ok(Infinity); setTimeout(ok, 60000, Infinity); w.postMessage({t:'bench', threads, beside}) });
+    w.terminate(); if(ms < best.ms) best = {v:2, cores, threads, beside, ms};
+  }
+  if(best.ms < Infinity) store.set('rc-cores', best);
+  return best;
+}
+async function startWorker(){
+  const use = await tune();
   say('מכין את זיהוי הדיבור… זה לוקח כמה שניות');
   worker = new Worker('worker.js');
   worker.onerror = e => { broken = true; say('זיהוי הדיבור לא עלה בטאבלט הזה (' + (e.message || 'שגיאה') + ')') };
@@ -33,11 +49,11 @@ function startWorker(){
     else if(m.t === 'error'){ console.error(m.text); if(!ready){ broken = true; say('זיהוי הדיבור לא עלה בטאבלט הזה (' + m.text + ')') } }
     else if(m.t === 'ready'){
       ready = true; const s = m.speed, pct = Math.round(s.load * 100);
-      $('#about').textContent = `הכל פועל בטאבלט, בלי אינטרנט. עומס: ${pct}% (טקסט ${s.text}, קול ${s.who}, ליבות ${s.threads}). מודל העברית: יעקב קולני ו־ivrit.ai, רישיון CC BY 4.0.`;
+      $('#about').textContent = `הכל פועל בטאבלט, בלי אינטרנט. עומס: ${pct}% (${s.ms} אלפיות השנייה, ליבות ${use.threads}+${use.beside}). מודל העברית: יעקב קולני ו־ivrit.ai, רישיון CC BY 4.0.`;
       slow = pct > 90; showStatus();
     }
   };
-  send({t:'start', saved:store.get('rc-people', null)});
+  send({t:'start', saved:store.get('rc-people', null), threads:use.threads, beside:use.beside});
 }
 function listen(){ send({t:'listen', on:started && !paused && page === 'live'}); showStatus() }
 function showStatus(){
@@ -76,6 +92,8 @@ async function download(list){
   $('#bar').hidden = true;
 }
 async function prepare(){
+  const had = navigator.serviceWorker && navigator.serviceWorker.controller;
+  if(had) navigator.serviceWorker.oncontrollerchange = () => { if(!started && $('#bar').hidden) location.reload() };   // a new version just arrived
   if(!('serviceWorker' in navigator) || !window.caches) return say('הדפדפן הזה לא מתאים. צריך לפתוח בכרום, בכתובת שמתחילה ב־https.');
   try{ await navigator.serviceWorker.register('sw.js') }catch(e){ if(!navigator.serviceWorker.controller) return say('אין חיבור. בפעם הראשונה צריך אינטרנט.') }
   await navigator.serviceWorker.ready;

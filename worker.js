@@ -6,10 +6,18 @@ const SR = 16000, READER = 'reader', MATCH = .38;
 const LOUD = .06, MAX_GAIN = 12;
 const PRE = .6 * SR | 0;                 // kept from before speech is noticed
 const WIN = 150, CHUNK = 128, NEED = 141; // frames of 10 ms: voice window, text step, text input
+const MAYBE = .22;                        // a doubtful voice closest to the reader's is hidden from here up
+const LAG = .3;                           // the text model reports a word this much after it began
 const SOFT_END = 10 * SR, HARD_END = 18 * SR;
 let QUIET = .8, STRICT = true;             // pause that ends a line; one reader window is enough to hide
 let GUARD = .5;                             // seconds next to the reader's speech that are hidden too, in case of doubt
-let HOP = 50, vad, voice, enc, dec, join, tokens;
+let UNSURE = 0;                           // look closer around voice checks weaker than this (0: only where they disagree)
+let LEAD = 35, MORE = 1;                  // start a voice check this many frames before the text needs it; extra checks where the voice changes
+let GUESS = 2;                            // show words this many times per text step; 1 means only when it is complete
+let PEEK = .4;                            // show the last words this long after the voice stops
+let chain = Promise.resolve(), waiting = 0;   // pieces of sound (64 ms) still to be handled
+const late = () => waiting > 6;           // falling behind: skip the extras, keep up with the words
+let vad, enc, dec, join, tokens;
 
 /* ---------- sound features (Kaldi fbank, 80 bands), shared by the text and voice models ---------- */
 const N = 512, HALF = 256, LEN = 400, STEP = 160;
@@ -75,32 +83,37 @@ async function file(name){
   if(!r.ok) throw new Error(name + ' ' + r.status);
   return r;
 }
-async function load(){
+/* The voice model lives in voice.js, so names are worked out while the text is. */
+let voiceWorker, asked = 0; const answers = new Map();
+function voice(msg, move){
+  return new Promise((ok, no) => { answers.set(++asked, [ok, no]); voiceWorker.postMessage({...msg, id: asked}, move) });
+}
+function embed(frames){
+  const x = new Float32Array(frames.length * 80); frames.forEach((f, i) => x.set(f, i * 80));
+  return voice({x, n: frames.length}, [x.buffer]).then(r => r.e);
+}
+async function load(threads, beside){    // beside: cores for the voice model
   ort.env.wasm.wasmPaths = new URL('ort/', self.location).href;
-  const cores = navigator.hardwareConcurrency || 4;
-  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, Math.min(4, cores >> 1)) : 1;
-  const open = async name => ort.InferenceSession.create(new Uint8Array(await (await file(name)).arrayBuffer()),
-    {executionProviders: ['wasm'], graphOptimizationLevel: 'all'});
-  vad = await open('silero_vad.onnx'); voice = await open('campplus.onnx');
-  dec = await open('decoder.int8.onnx'); join = await open('joiner.int8.onnx'); enc = await open('encoder.int8.onnx');
+  ort.env.wasm.numThreads = self.crossOriginIsolated ? threads || Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) >> 1)) : 1;
+  voiceWorker = new Worker('voice.js');
+  voiceWorker.onmessage = ({data: d}) => { const [ok, no] = answers.get(d.id); answers.delete(d.id); d.error ? no(new Error(d.error)) : ok(d) };
+  voiceWorker.onerror = e => { for(const [, no] of answers.values()) no(new Error('voice ' + e.message)); answers.clear() };
+  const bytes = async name => new Uint8Array(await (await file(name)).arrayBuffer());
+  const open = async name => ort.InferenceSession.create(await bytes(name), {executionProviders: ['wasm'], graphOptimizationLevel: 'all'});
+  const v = await bytes('campplus.onnx'), opened = voice({model: v, threads: self.crossOriginIsolated ? beside || 1 : 1}, [v.buffer]);
+  vad = await open('silero_vad.onnx'); dec = await open('decoder.int8.onnx'); join = await open('joiner.int8.onnx'); enc = await open('encoder.int8.onnx');
+  await opened;
   tokens = [];
   for(const l of (await (await file('tokens.txt')).text()).split('\n')){ const k = l.lastIndexOf(' '); if(k > 0) tokens[+l.slice(k + 1)] = l.slice(0, k) }
-  // how fast is this tablet? one second of speech costs this many seconds of work
-  const s = new Sound(); s.push(Float32Array.from({length: SR * 3}, () => Math.random() * .02 - .01));
-  const t = new Text(s); await t.step(); await embed(s.frames.slice(0, WIN));
-  t.pos = 0; let t0 = performance.now(); await t.step(); const text = performance.now() - t0;
-  t0 = performance.now(); await embed(s.frames.slice(0, WIN)); const who = performance.now() - t0;
-  if(who > 120) HOP = 100;
-  return {load: (text / 1280 + who / (HOP * 10)), text: Math.round(text), who: Math.round(who), threads: ort.env.wasm.numThreads};
+  // how fast is this tablet? one step handles 1.28 seconds of speech, text and voice side by side
+  const s = new Sound(); s.push(Float32Array.from({length: SR * 2}, () => Math.random() * .02 - .01));
+  const took = [];
+  for(let i = 0; i < 5; i++){ const t = new Text(s.frames), t0 = performance.now(); await Promise.all([t.step(), embed(s.frames.slice(0, WIN))]); took.push(performance.now() - t0) }
+  const ms = took.slice(1).sort((a, b) => a - b)[1];
+  return {load: ms / 1280, ms: Math.round(ms), threads: ort.env.wasm.numThreads};
 }
-async function embed(frames){
-  const n = frames.length, x = new Float32Array(n * 80), m = new Float64Array(80);
-  for(const f of frames) for(let b = 0; b < 80; b++) m[b] += f[b] / n;
-  frames.forEach((f, i) => { for(let b = 0; b < 80; b++) x[i * 80 + b] = f[b] - m[b] });
-  return unit((await voice.run({x: T('float32', x, [1, n, 80])})).embedding.data);
-}
-function unit(v){ let s = 0; for(const x of v) s += x * x; s = Math.sqrt(s) + 1e-9; return Float32Array.from(v, x => x / s) }
 const dot = (a, b) => { let s = 0; for(let i = 0; i < a.length; i++) s += a[i] * b[i]; return s };
+function unit(v){ const s = Math.sqrt(dot(v, v)) + 1e-9; return v.map(x => x / s) }
 
 const DIM = [192,256,384,512,384,256], LAYERS = [2,2,3,4,3,2], KERNEL = [31,31,15,15,15,31], LEFT = [256,128,64,32,64,128], HEADS = [4,4,4,8,4,4];
 function blank(){
@@ -114,12 +127,17 @@ function blank(){
   s.embed_states = z(1, 128, 3, 19); s.processed_lens = T('int64', new BigInt64Array(1), [1]);
   return s;
 }
-class Text {                              // Hebrew text of one Sound, 1.28 s at a time
-  constructor(sound){ this.sound = sound; this.state = blank(); this.pos = 0; this.ctx = [-1, 0]; this.out = [] }
-  get ready(){ return this.sound.frames.length >= this.pos + NEED }
+class Text {                              // Hebrew text of a list of frames, 1.28 s at a time
+  constructor(frames){ this.frames = frames; this.state = blank(); this.pos = 0; this.ctx = [-1, 0]; this.out = [] }
+  get ready(){ return this.frames.length >= this.pos + NEED }
+  ending(until){                          // a copy that hears silence next, ready to give the last words
+    const t = Object.assign(Object.create(Text.prototype), this, {frames: this.frames.slice(), state: {...this.state}, out: [...this.out]});
+    while(t.frames.length < until + CHUNK + NEED) t.frames.push(HUSH);
+    return t;
+  }
   async step(){
     const x = new Float32Array(NEED * 80);
-    for(let i = 0; i < NEED; i++) x.set(this.sound.frames[this.pos + i], i * 80);
+    for(let i = 0; i < NEED; i++) x.set(this.frames[this.pos + i], i * 80);
     const r = await enc.run({x: T('float32', x, [1, NEED, 80]), ...this.state});
     for(const k in this.state) this.state[k] = r['new_' + k];
     const e = r.encoder_out, n = e.dims[1], d = e.dims[2];
@@ -143,6 +161,8 @@ class Text {                              // Hebrew text of one Sound, 1.28 s at
     return out.filter(x => x.w);
   }
 }
+
+const HUSH = new Float32Array(80).fill(Math.log(1.1920929e-7));
 
 /* ---------- speech detection (Silero) ---------- */
 class Vad {
@@ -170,37 +190,70 @@ function save(c){
   postMessage({t: 'keep', data: cfg.remember ? {cfg, voices: Object.fromEntries(Object.entries(voices).map(([k, v]) => [k, Array.from(v)]))} : null});
 }
 function who(e){
-  let best = null, sim = MATCH;
-  for(const k in voices){ const s = dot(voices[k], e); if(s >= sim){ best = k; sim = s } }
-  return best;
+  let near = null, sim = -1;
+  for(const k in voices){ const s = dot(voices[k], e); if(s > sim){ near = k; sim = s } }
+  return {w: sim >= MATCH ? near : null, near, sim};
 }
 
 /* ---------- one stretch of speech ---------- */
 class Segment {
-  constructor(id){ this.id = id; this.sound = new Sound(); this.text = new Text(this.sound); this.wins = [] }
-  async add(x){
+  constructor(id, quiet){                 // quiet: frames of silence at the start
+    this.id = id; this.sound = new Sound(); this.text = new Text(this.sound.frames); this.wins = []; this.quiet = quiet; this.tail = null;
+    this.next = NEED; this.jobs = []; this.view = null; this.guessed = 0;
+  }
+  async look(end){                        // check the voice in the 1.5 s before this frame
+    const s = Math.max(this.quiet, end - WIN);
+    if(end - s < 40 || this.wins.some(x => Math.abs(x.end - end) < 25)) return;
+    const e = await embed(this.sound.frames.slice(s, end));
+    this.wins.push({s, end, e, ...who(e)}); this.wins.sort((a, b) => a.s - b.s);
+  }
+  async closer(){                         // look between two checks that disagree or are unsure
+    if(late() || Object.keys(voices).length < 2) return;
+    const more = [];
+    this.wins.forEach((b, i) => {
+      const a = this.wins[i - 1]; if(!a || b.seen) return; b.seen = true;
+      const gap = b.end - a.end;
+      if(gap > 70 && (a.w !== b.w || Math.min(a.sim, b.sim) < UNSURE)) for(let k = 1; k <= MORE; k++) more.push(a.end + gap * k / (MORE + 1) | 0);
+    });
+    if(more.length){ const n = new Set(this.wins); await Promise.all(more.map(e => this.look(e))); for(const w of this.wins) if(!n.has(w)) w.seen = true }
+  }
+  start(end){ this.jobs.push(this.look(end).then(() => this.closer()).catch(e => { this.failed = e })) }
+  async named(){                          // wait until every voice check asked for so far is in
+    while(this.jobs.length) await this.jobs.shift();
+    if(this.failed) throw this.failed;
+  }
+  async add(x, silent){                   // silent: seconds since the voice stopped
     this.sound.push(x);
-    let s;
-    while(this.sound.frames.length >= (s = this.wins.length * HOP) + WIN){
-      const e = await embed(this.sound.frames.slice(s, s + WIN)); this.wins.push({s, e, w: who(e)});
-    }
     let moved = false;
-    while(this.text.ready){ await this.text.step(); moved = true }
+    while(this.next <= this.sound.frames.length){ this.start(this.next); this.next += this.next === NEED ? CHUNK - LEAD : CHUNK }
+    while(this.text.ready){ await this.text.step(); moved = true; this.view = null; this.guessed = 0 }
+    if(!moved && !silent && !late() && this.guessed < GUESS - 1 && this.sound.frames.length >= this.text.pos + NEED - CHUNK * (GUESS - 1 - this.guessed) / GUESS){
+      this.guessed++; await this.guess(); moved = true;
+    }
+    if(!silent) this.tail = null;
+    else if(silent >= PEEK && !this.tail && !late()){ await this.finish(silent); moved = true }
     if(moved) await this.show(false);
   }
-  async close(){
-    const n = this.sound.n; this.spoken = n;
-    this.sound.push(new Float32Array(SR * .3 | 0));
-    const tail = (NEED + Math.ceil(Math.max(0, this.sound.frames.length - NEED) / CHUNK) * CHUNK) * STEP + LEN - this.sound.n;
-    if(tail > 0) this.sound.push(new Float32Array(tail));
-    while(this.text.ready && this.text.pos * STEP < n + .3 * SR) await this.text.step();
+  async guess(){                          // an early look at a half-filled text step; the full step replaces it
+    const n = this.sound.frames.length, t = this.text.ending(n);
+    this.start(n - LEAD / 2 | 0); await t.step();
+    while(t.out.length > this.text.out.length && t.out[t.out.length - 1].t * 100 > n - 5) t.out.pop();   // heard only in the added silence
+    this.view = t;
+  }
+  async finish(silent){                   // the last words, without waiting for the text step to fill up
+    const n = this.sound.frames.length, end = Math.min(n, n - (silent * 100 | 0) + 5), t = this.text.ending(end + 40);
+    this.start(end);
+    while(t.pos < end + 40) await t.step();
+    this.tail = t;
+  }
+  async close(silent){
+    if(!this.tail) await this.finish(silent);
     await this.show(true);
   }
-  async whole(final){
-    const n = Math.min(this.sound.frames.length, (this.spoken || this.sound.n) / STEP | 0);
-    if(n < 300 || !this.wins.length) return who(await embed(this.sound.frames.slice(0, n)));
+  whole(){
+    if(!this.wins.length) return null;
     const m = new Float32Array(192); for(const {e} of this.wins) for(let i = 0; i < 192; i++) m[i] += e[i];
-    return who(unit(m));
+    const r = who(unit(m)); return r.w === null && r.near === READER && r.sim > MAYBE ? READER : r.w;   // in doubt, hide the reader
   }
   quietest(lo, hi){                       // seconds
     let best = lo, low = Infinity;
@@ -210,32 +263,33 @@ class Segment {
     }
     return best;
   }
-  async split(final){                     // [{who, from}] where the speaker changes
-    if(Object.keys(voices).length < 2 || this.wins.length < 4) return [{who: await this.whole(final), from: 0}];
+  split(final){                           // [{who, from}] where the speaker changes
+    if(Object.keys(voices).length < 2 || this.wins.length < 3) return [{who: this.whole(), from: 0}];
     const runs = [];
     this.wins.forEach(({w}, i) => { const r = runs[runs.length - 1]; if(r && r.w === w) r.b = i; else runs.push({w, a: i, b: i}) });
     const merged = [];
     for(const r of runs){
-      if(r.w === null || (r.a === r.b && !(STRICT && r.w === READER))) continue;   // trust only two agreeing windows in a row
+      if(r.w === null || (r.a === r.b && !(STRICT && r.w === READER))) continue;   // trust only two agreeing checks in a row
       const p = merged[merged.length - 1]; if(p && p.w === r.w) p.b = r.b; else merged.push({...r});
     }
-    const out = merged.length < 2 ? [{who: await this.whole(final), from: 0}] : merged.map((r, i) => {
+    const out = merged.length < 2 ? [{who: this.whole(), from: 0}] : merged.map((r, i) => {
       if(!i) return {who: r.w, from: 0};
       const g = merged[i - 1].w === READER ? GUARD : r.w === READER ? -GUARD : 0;
-      const mid = (this.wins[merged[i - 1].b].s + this.wins[r.a].s + WIN) / 200 + g;
+      const mid = (this.wins[merged[i - 1].b].end + this.wins[r.a].s) / 200 + g;
       return {who: r.w, from: this.quietest(mid - .5, mid + .5)};
     });
     const last = runs[runs.length - 1];           // a new voice may just have started: wait before naming it
-    if(!final && last.w !== out[out.length - 1].who) out.push({who: undefined, from: (this.wins[last.a].s + WIN / 2) / 100});
+    if(!final && last.w !== out[out.length - 1].who) out.push({who: undefined, from: (this.wins[last.a].s + this.wins[last.a].end) / 200});
     return out;
   }
   async show(final){
-    const words = this.text.words(), parts = [], sp = await this.split(final);
+    await this.named();
+    const words = (this.tail || this.view || this.text).words(), parts = [], sp = this.split(final);
     sp.forEach((p, i) => {
-      if(p.who === undefined) return;
+      if(p.who === undefined || (p.who === null && !final && this.wins.length < 2)) return;
       if(p.who === READER){ parts.push({who: READER}); return }   // the reader's words never leave this function
       const end = i + 1 < sp.length ? sp[i + 1].from : Infinity;
-      const text = words.filter(w => w.t >= p.from && w.t < end).map(w => w.w).join(' ');
+      const text = words.filter(w => (!i || w.t - LAG >= p.from) && w.t - LAG < end).map(w => w.w).join(' ');
       if(text) parts.push({who: p.who, text});
     });
     postMessage({t: 'seg', id: this.id, fin: final, parts});
@@ -259,10 +313,10 @@ async function feed(pcm){
     const b = rest.slice(0, 512); rest = rest.slice(512);
     const talking = await det.block(b);
     if(seg){
-      await seg.add(b);
+      await seg.add(b, det.down / SR);
       const n = seg.sound.n;
-      if(!talking || n >= HARD_END || (n >= SOFT_END && det.down >= 1024)){ const done = seg; seg = null; pre = new Float32Array(0); await done.close() }   // empty: no word twice
-    }else if(talking){ seg = new Segment(segId++); await seg.add(cat(pre, b)) }
+      if(!talking || n >= HARD_END || (n >= SOFT_END && det.down >= 1024)){ const done = seg; seg = null; pre = new Float32Array(0); await done.close(det.down / SR) }   // empty: no word twice
+    }else if(talking){ seg = new Segment(segId++, Math.max(0, pre.length + 512 - .3 * SR) / STEP | 0); await seg.add(cat(pre, b), 0) }
     pre = cat(pre, b).slice(-PRE);
   }
 }
@@ -276,8 +330,9 @@ async function enroll(chunks){            // voice print, or null if there is un
   return sound.n >= 3 * SR ? embed(sound.frames) : null;
 }
 async function command(m){
-  if(m.t === 'start'){ restore(m.saved); const speed = await load(); reset(); postMessage({t: 'cfg', cfg: pub()}); postMessage({t: 'ready', speed}) }
-  else if(m.t === 'listen'){ if(seg){ const d = seg; seg = null; await d.close() } on = m.on; reset() }
+  if(m.t === 'start'){ restore(m.saved); const speed = await load(m.threads, m.beside); GUESS = speed.ms < 300 ? 2 : 1; reset(); postMessage({t: 'cfg', cfg: pub()}); postMessage({t: 'ready', speed}) }
+  else if(m.t === 'bench') postMessage({t: 'bench', ...await load(m.threads, m.beside)});
+  else if(m.t === 'listen'){ if(seg){ const d = seg; seg = null; await d.close(det.down / SR) } on = m.on; reset() }
   else if(m.t === 'enroll'){ on = false; enrolling = {id: m.id, audio: []} }
   else if(m.t === 'enroll_stop' && enrolling){
     const e = enrolling; enrolling = null; const v = await enroll(e.audio); if(v) pending[e.id] = v;
@@ -287,7 +342,6 @@ async function command(m){
   else if(m.t === 'save'){ save(m.cfg); postMessage({t: 'cfg', cfg: pub()}) }
   else if(m.t === 'mark') postMessage(m);
 }
-let chain = Promise.resolve(), waiting = 0;
 onmessage = e => {
   const pcm = e.data instanceof ArrayBuffer;
   if(pcm){ waiting++; if(waiting % 32 === 0) postMessage({t: 'lag', s: waiting * .064}) }
