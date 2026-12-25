@@ -63,6 +63,17 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:48px;heigh
 .ends{display:flex;justify-content:space-between;color:var(--soft);font-size:20px}
 .row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .row span{font-size:24px;font-weight:600}
+.pick{display:flex;gap:0;border:3px solid var(--ink);border-radius:20px;overflow:hidden;margin:0 0 16px}
+.pick button{flex:1;min-height:68px;border:0;background:transparent;font-size:26px;font-weight:600;padding:6px 12px}
+.pick button+button{border-inline-start:3px solid var(--ink)}
+.pick button[aria-checked=true]{background:var(--ink);color:var(--bg)}
+#recTx{margin:0 0 14px;font-size:24px}
+#recBtn{font-size:28px;min-height:76px;padding:0 40px}
+#recBtn.on{background:#d92d20;border-color:#d92d20;color:#fff}
+#byRec{margin:0 0 24px}
+#reset[hidden]+#close{margin-inline-start:auto}
+.bar{height:26px;border-radius:13px;background:var(--bg);border:2px solid var(--line);overflow:hidden;margin:0 0 16px}
+.bar i{display:block;height:100%;width:0;background:var(--mark);transition:width .25s}
 #heard{margin:0 0 18px;font-size:24px;font-weight:600;min-height:1.4em}
 #about{margin:16px 0 0;font-size:15px;color:var(--soft)}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
@@ -73,7 +84,10 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:48px;heigh
 <button id="gear" aria-label="הגדרות" aria-expanded="false" aria-controls="set"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-2.8 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.9l.1-.1a1.7 1.7 0 0 0-1.2-2.8H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.9-2.8l.1.1a1.7 1.7 0 0 0 2.8-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.8 1.2l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0 1.2 2.8h.1a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
 
 <section id="set" aria-label="הגדרות" hidden>
+  <div class="pick" role="radiogroup" aria-label="איזה קול לא לכתוב"><button role="radio" id="mRec">לא לכתוב את הקול שהוקלט</button><button role="radio" id="mLow">לא לכתוב קול נמוך</button></div>
   <p id="heard" role="status"></p>
+  <div id="byRec"><p id="recTx" role="status"></p><div class="bar" id="recBar" hidden><i></i></div><button class="btn main" id="recBtn">הקלטה</button></div>
+  <div id="byLow">
   <div class="knob">
     <div class="head"><label for="line">איזה קול נחשב נמוך</label><output id="lineV" for="line"></output></div>
     <div class="track"><i id="lineM" hidden></i><input type="range" id="line" min="80" max="200" step="1"></div>
@@ -83,6 +97,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:48px;heigh
     <div class="head"><label for="share">כמה מהדיבור צריך להיות נמוך</label><output id="shareV" for="share"></output></div>
     <div class="track"><i id="shareM" hidden></i><input type="range" id="share" min="10" max="90" step="5"></div>
     <div class="ends"><span>להסתיר פחות</span><span>להסתיר יותר</span></div>
+  </div>
   </div>
   <div class="row"><span>גודל הכתב</span><button class="btn" id="smaller" aria-label="הקטנת הכתב">−</button><button class="btn" id="bigger" aria-label="הגדלת הכתב">+</button>
     <button class="btn" id="reset" style="margin-inline-start:auto">איפוס</button><button class="btn main" id="close">סגירה</button></div>

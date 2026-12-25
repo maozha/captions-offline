@@ -46,13 +46,13 @@ class Depth {
     if(this.hz.length > 6000){ this.hz.splice(0, 3000); this.quiet.splice(0, 3000); this.first += 3000 }
   }
   /* The stretches between two moments (seconds since the start): [{deep, from, to}] */
-  split(from, to){
+  split(from, to, him, steady = STEADY){                   // him(i): evidence that moment i (10 ms steps) is the recorded man; without it the two settings decide
     const a = Math.max(this.first, from * 100 | 0), b = Math.min(this.k, Math.ceil(to * 100)), n = b - a; if(n < 1) return [{deep: false, from, to}];
     const low = .5 / SHARE, high = .5 / (1 - SHARE), back = new Uint8Array(n * 2); let O = 0, D = 0;
     for(let i = 0; i < n; i++){
-      const f = this.hz[a + i - this.first], q = this.quiet[a + i - this.first], c = q ? STEADY : INSIDE;
-      let o = O, d = D; if(D - c > O){ o = D - c; back[i * 2] = 1 } if(O - c > D){ d = O - c; back[i * 2 + 1] = 1 }
-      O = o; D = d + (f ? f < LINE ? low : -high : 0);
+      const f = this.hz[a + i - this.first], q = this.quiet[a + i - this.first], c = q ? steady : INSIDE;
+      let o = O, d = D, x = him ? (q ? 0 : him(a + i, f)) : f ? f < LINE ? low : -high : 0; if(D - c > O){ o = D - c; back[i * 2] = 1 } if(O - c > D){ d = O - c; back[i * 2 + 1] = 1 }
+      O = o; D = d + x;
     }
     let s = D > O ? 1 : 0; const out = []; let end = n;
     for(let i = n - 1; i >= 0; i--) if(back[i * 2 + s]){ out.unshift({deep: !!s, from: (a + i) / 100, to: (a + end) / 100}); end = i; s ^= 1 }

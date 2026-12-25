@@ -1,4 +1,5 @@
-/* All listening happens here, on the tablet: speech detection, Hebrew text, and hiding the deep voice (depth.js). */
+/* All listening happens here, on the tablet: speech detection, Hebrew text, and hiding one voice:
+   either the recorded one (voice.js compares voices) or any deep one (depth.js measures pitch). */
 importScripts('ort/ort.wasm.min.js', 'depth.js');
 
 const SR = 16000;
@@ -156,21 +157,55 @@ class Vad {
   }
 }
 
+/* ---------- the recorded voice ---------- */
+const LIKE = .36, LOOK = 100, EVERY = 64;  // match score from which it is him; each check hears 1 s of sound, every .64 s
+let byRecord = false, him = null;          // him: {e: voice print, hz: [lowest, highest] pitch he used in the recording}
+let voiceReady = null, voiceWorker, asked = 0; const answers = new Map();
+function voice(msg, move){ return new Promise((ok, no) => { answers.set(++asked, [ok, no]); voiceWorker.postMessage({...msg, id: asked}, move) }) }
+function openVoice(){                      // loaded only when it is needed
+  return voiceReady = voiceReady || (async () => {
+    voiceWorker = new Worker('voice.js');
+    voiceWorker.onmessage = ({data: d}) => { const [ok, no] = answers.get(d.id); answers.delete(d.id); d.error ? no(new Error(d.error)) : ok(d) };
+    voiceWorker.onerror = e => { for(const [, no] of answers.values()) no(new Error('voice ' + e.message)); answers.clear() };
+    const v = new Uint8Array(await (await file('campplus.onnx')).arrayBuffer());
+    await voice({model: v, threads: self.crossOriginIsolated && (navigator.hardwareConcurrency || 4) >= 6 ? 2 : 1}, [v.buffer]);
+  })().catch(e => { voiceReady = null; throw e });
+}
+async function embed(frames){
+  const x = new Float32Array(frames.length * 80); frames.forEach((f, i) => x.set(f, i * 80));
+  await openVoice(); return (await voice({x, n: frames.length}, [x.buffer])).e;
+}
+const dot = (a, b) => { let s = 0; for(let i = 0; i < a.length; i++) s += a[i] * b[i]; return s };
+
 /* ---------- one stretch of speech ---------- */
 class Segment {
-  constructor(id, at){                    // at: the moment it starts, in seconds of listening
+  constructor(id, at, quiet = 0){         // at: the moment it starts, in seconds of listening; quiet: frames of silence at its start
+    this.checks = []; this.jobs = []; this.quiet = quiet; this.checked = quiet + 75 - EVERY;
     this.id = id; this.at = at; this.sound = new Sound(); this.text = new Text(this.sound.frames); this.tail = this.view = null; this.guessed = 0;
   }
   async add(x, silent){                   // silent: seconds since the voice stopped
     this.sound.push(x);
-    let moved = false;
+    let moved = false; const n = this.sound.frames.length;
+    if(silent < .3 && n - this.checked >= (late() ? 2 * EVERY : EVERY)) this.check(n);
     while(this.text.ready){ await this.text.step(); moved = true; this.view = null; this.guessed = 0 }
     if(!moved && !silent && !late() && this.guessed < GUESS - 1 && this.sound.frames.length >= this.text.pos + NEED - CHUNK * (GUESS - 1 - this.guessed) / GUESS){
       this.guessed++; await this.guess(); moved = true;
     }
     if(!silent) this.tail = null;
     else if(silent >= PEEK && !this.tail && !late()){ await this.finish(silent); moved = true }
-    if(moved) this.show(false);
+    if(moved){ if(silent < .3 && n - this.checked >= 20 && !late()) this.check(n); await this.show(false) }
+  }
+  check(end){                             // how much does the last second sound like the recorded voice?
+    this.checked = end; if(!byRecord || !him) return;
+    const b = Math.max(this.quiet, end - LOOK), who = him; if(end - b < 40) return;
+    this.jobs.push(embed(this.sound.frames.slice(b, end)).then(e => { this.checks.push([b, end, dot(e, who.e)]) }).catch(err => postMessage({t: 'error', text: 'voice ' + err.message})));   // the text goes on without it
+  }
+  hidden(){                               // the stretches that must not be written
+    const to = this.at + this.sound.n / SR; if(!byRecord) return depth.split(this.at, to).filter(p => p.deep);
+    if(!him || !this.checks.length) return [];
+    const n = this.sound.frames.length + 2, sum = new Float64Array(n), cnt = new Float64Array(n), at = this.at * 100 | 0, [lo, hi] = him.hz;
+    for(const [b, e, s] of this.checks) for(let i = b; i < e; i++){ sum[i] += s; cnt[i]++ }
+    return depth.split(this.at, to, (i, f) => { const k = Math.min(n - 1, Math.max(0, i - at)); return (cnt[k] ? (sum[k] / cnt[k] - LIKE) * 5 : 0) - (f && (f > hi || f < lo) ? .5 : 0) }, 6).filter(p => p.deep);
   }
   async guess(){                          // an early look at a half-filled text step; the full step replaces it
     const n = this.sound.frames.length, t = this.text.ending(n);
@@ -180,15 +215,17 @@ class Segment {
   }
   async finish(silent){                   // the last words, without waiting for the text step to fill up
     const n = this.sound.frames.length, end = Math.min(n, n - (silent * 100 | 0) + 5), t = this.text.ending(end + 40);
+    if(end - this.checked >= 10) this.check(end);
     while(t.pos < end + 40) await t.step();
     this.tail = t;
   }
   async close(silent){
     if(!this.tail) await this.finish(silent);
-    this.show(true);
+    await this.show(true);
   }
-  show(final){                            // the deep voice's words never leave this function
-    const deep = depth.split(this.at, this.at + this.sound.n / SR).filter(p => p.deep), lines = []; let open = false;
+  async show(final){                      // the hidden voice's words never leave this function
+    while(this.jobs.length) await this.jobs.shift();
+    const deep = this.hidden(), lines = []; let open = false;
     for(const {w, t} of (this.tail || this.view || this.text).words()){
       const at = this.at + t - LAG;
       if(deep.some(p => at > p.from - GUARD && at < p.to + GUARD)){ open = false; continue }
@@ -201,16 +238,33 @@ class Segment {
 /* ---------- the microphone stream ---------- */
 let on = false, watch = false, level = LOUD, depth, used = 0, det, seg = null, segId = 0, pre = new Float32Array(0), rest = new Float32Array(0);
 const cat = (a, b) => { const c = new Float32Array(a.length + b.length); c.set(a); c.set(b, a.length); return c };
-function reset(){ det = new Vad(); depth = new Depth(); used = 0; seg = null; pre = rest = new Float32Array(0) }
-let ticks = 0;
+function reset(){ if(recording) recording = null; det = new Vad(); depth = new Depth(); used = 0; seg = null; pre = rest = new Float32Array(0) }
+let ticks = 0, recording = null; const WANT = 15, ENOUGH = 6;   // seconds of speech in the recording
+async function record(x){                 // keeps only speech, so pauses do no harm
+  const r = recording; r.rest = cat(r.rest, x);
+  while(r.rest.length >= 512){
+    const b = r.rest.slice(0, 512); r.rest = r.rest.slice(512);
+    if(await r.vad.block(b)){ r.held.forEach(h => r.sound.push(h)); r.held = []; if(r.vad.down < .3 * SR) r.sound.push(b) } else { r.held.push(b); if(r.held.length > 10) r.held.shift() }
+  }
+  const have = r.sound.n / SR; if(++ticks % 4 === 0) postMessage({t: 'recording', have: Math.min(have, WANT), want: WANT});
+  if(have >= WANT) await recorded();
+}
+async function recorded(){
+  const r = recording; recording = null; if(!r) return;
+  const h = r.depth.hz.filter(f => f).sort((a, b) => a - b); let made = null;
+  if(r.sound.n >= ENOUGH * SR && h.length > 100) made = {e: Array.from(await embed(r.sound.frames), v => +v.toFixed(5)), hz: [h[h.length * .03 | 0] / 1.15, h[h.length * .97 | 0] * 1.15].map(Math.round)};
+  if(made) him = made;
+  reset(); postMessage({t: 'recorded', him: made});
+}
 async function feed(pcm){
   if(!on) return;
   let x = Float32Array.from(pcm, v => v / 32768), s = 0;
-  depth.push(x);
+  const raw = x; if(!recording) depth.push(x);
   for(const v of x) s += v * v;
   level = Math.max(Math.sqrt(s / x.length), level * .995);
   const g = Math.min(MAX_GAIN, Math.max(1, LOUD / (level + 1e-9)));
   x = x.map(v => Math.max(-1, Math.min(1, v * g)));
+  if(recording){ recording.depth.push(raw); return record(x) }
   rest = cat(rest, x);
   while(rest.length >= 512){
     const b = rest.slice(0, 512); rest = rest.slice(512); used += 512;
@@ -219,18 +273,23 @@ async function feed(pcm){
       await seg.add(b, det.down / SR);
       const n = seg.sound.n;
       if(!talking || n >= HARD_END || (n >= SOFT_END && det.down >= 1024)){ const done = seg; seg = null; pre = new Float32Array(0); await done.close(det.down / SR) }   // empty: no word twice
-    }else if(talking){ seg = new Segment(segId++, (used - 512 - pre.length) / SR); await seg.add(cat(pre, b), 0) }
+    }else if(talking){ seg = new Segment(segId++, (used - 512 - pre.length) / SR, Math.max(0, pre.length + 512 - .3 * SR) / STEP | 0); await seg.add(cat(pre, b), 0) }
     pre = cat(pre, b).slice(-PRE);
   }
-  if(watch && ++ticks % 4 === 0)postMessage({t: 'voice', v: depth.now()});
+  if(watch && ++ticks % 4 === 0){
+    let v = null; if(!byRecord) v = depth.now(); else if(seg && (!him || seg.checks.length)){ const h = seg.hidden(), n = seg.at + seg.sound.n / SR; v = {deep: h.some(p => p.to > n - det.down / SR - .15)} }
+    postMessage({t: 'voice', v});
+  }
 }
 async function command(m){
   if(m.t === 'start'){ const speed = await load(m.threads); GUESS = speed.ms < 300 ? 2 : 1; reset(); postMessage({t: 'ready', speed}) }
   else if(m.t === 'bench') postMessage({t: 'bench', ...await load(m.threads)});
   else if(m.t === 'listen'){ if(seg){ const d = seg; seg = null; await d.close(det.down / SR) } on = m.on; reset() }
+  else if(m.t === 'record'){ if(seg){ const d = seg; seg = null; await d.close(det.down / SR) } if(m.on){ await openVoice(); reset(); recording = {vad: new Vad(), sound: new Sound(), depth: new Depth(), rest: new Float32Array(0), held: []} } else if(m.keep) await recorded(); else reset() }
 }
 onmessage = e => {
   if(e.data.t === 'knobs'){ LINE = e.data.line; SHARE = e.data.share; watch = e.data.watch; return }   // at once, not after the waiting sound
+  if(e.data.t === 'filter'){ byRecord = e.data.byRecord; him = e.data.him; if(seg) seg.checks = []; if(byRecord && him) openVoice().catch(err => postMessage({t: 'error', text: 'voice ' + err.message})); return }
   const pcm = e.data instanceof ArrayBuffer;
   if(pcm){ waiting++; if(waiting % 32 === 0) postMessage({t: 'lag', s: waiting * .064}) }
   chain = chain.then(() => pcm ? feed(new Int16Array(e.data)) : command(e.data))

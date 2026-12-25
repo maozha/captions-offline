@@ -1,5 +1,6 @@
 Hebrew speech model (models/encoder, decoder, joiner, tokens): zipformer2-66m-streaming-he by Yakov Kolani, CC BY 4.0,
   https://huggingface.co/ivrit-ai/zipformer2-66m-streaming-he - trained on audio from ivrit.ai; based on k2-fsa/icefall (Apache 2.0)
+Voice model (models/campplus.onnx): 3D-Speaker CAM++, Apache 2.0, https://github.com/modelscope/3D-Speaker
 Speech detection (models/silero_vad.onnx): Silero VAD, MIT, https://github.com/snakers4/silero-vad
 onnxruntime-web (ort/): Microsoft, MIT, https://github.com/microsoft/onnxruntime
 Rubik font (fonts/): The Rubik Project Authors, SIL Open Font License 1.1
